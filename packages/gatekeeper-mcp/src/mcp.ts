@@ -2,15 +2,17 @@
 //
 // Every call is either an observation or an approval-gated action, `readOnlyHint` decides which,
 // writes are queued rather than performed inline, and per-tool TypeScript is generated from the
-// server's schemas so Code Mode works.
+// server's schemas so Gadget code gets typed methods.
 //
 // The endpoint is whatever a user typed, so annotations never earn auto-approval here and a Gadget
 // bound to it is owner-only. See `sharing-policy.ts` and the README.
 import { RpcStub, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 import { validateRpc, skipRpcValidation } from "capnweb-validate";
-import { createLogger } from "@gadgets/backend-utils/logger";
+import { createLogger } from "@gadgets/observability/logger";
+import { readTextCapped } from "@gadgets/gatekeeper-kit/response-body";
 import {
   stripTrailingSlashes,
+  workerVersionTag,
   type AvatarImage,
   type Gatekeeper,
   type GatekeeperConnectCallback,
@@ -26,6 +28,7 @@ import {
 import type { ToolCatalog } from "@gadgets/mcp-shared/client";
 import {
   classifyTool,
+  MAX_TOOLS_PER_SERVER,
   type ServerTrust,
 } from "@gadgets/mcp-shared/tools";
 import { bindingNameFragment, hostOf } from "@gadgets/mcp-shared/util";
@@ -34,7 +37,7 @@ import { generateSessionTypes, sessionTypeName } from "@gadgets/mcp-shared/schem
 import { McpAccountBase, type ConnectedServer, type ConnectOutcome }
   from "@gadgets/mcp-shared/account";
 import { generateNonce } from "@gadgets/mcp-shared/connect-nonce";
-import { fetchTools, type ConnectionAccount } from "@gadgets/mcp-shared/connection";
+import { fetchTools, withClient, type ConnectionAccount } from "@gadgets/mcp-shared/connection";
 import { McpSessionBase } from "@gadgets/mcp-shared/session";
 import { McpFacetBase } from "@gadgets/mcp-shared/facet";
 import { looksLikePortal } from "@gadgets/mcp-shared/portal";
@@ -51,9 +54,9 @@ import {
 import { validateCustomEndpoint } from "@gadgets/mcp-shared/endpoint";
 import { fetchOptions } from "@gadgets/mcp-shared/fetch";
 import {
+  connectHandoffPageHtml,
   htmlResponse,
   INVALID_LINK_HTML,
-  SELF_CLOSING_HTML,
 } from "@gadgets/mcp-shared/html";
 import { handleMcpHttpRequest } from "@gadgets/mcp-shared/http";
 import {
@@ -63,6 +66,7 @@ import {
 } from "@gadgets/mcp-shared/user";
 import { connectFormHtml } from "./connect-form.js";
 import { serverIdFromEndpoint } from "./server-id.js";
+import { assertOwnServerSubresources, serverSubresourceId } from "./server-subresources.js";
 import { mcpResourceFor, mcpResources } from "./resources.js";
 import type { ConfiguratorUIOption } from "@gadgets/configurator-ui";
 import { MCP_BASE_TYPES } from "@gadgets/mcp-shared/base-types";
@@ -91,6 +95,9 @@ function getBaseUrl(env: Env): string {
 // ---------------------------------------------------------------------------
 // HTTP handler — serves the connect form and the OAuth callback.
 
+// The route checks only path shape before reading the form; the account checks the nonce after.
+const MAX_CONNECT_FORM_BYTES = 16 * 1024;
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     return handleMcpHttpRequest(req, {
@@ -113,7 +120,12 @@ export default {
           }
           return htmlResponse(connectFormHtml(path));
         }
-        const form = await request.formData();
+        let form: URLSearchParams;
+        try {
+          form = new URLSearchParams(await readTextCapped(request, MAX_CONNECT_FORM_BYTES));
+        } catch {
+          return new Response("Invalid form submission.", { status: 400 });
+        }
         return continueConnect(
           account, initiationNonce, String(form.get("url") ?? ""), env, path);
       },
@@ -159,7 +171,7 @@ async function continueConnect(
 
   if (outcome.kind === "invalid") return htmlResponse(INVALID_LINK_HTML, 400);
   if (outcome.kind === "redirect") return Response.redirect(outcome.url, 302);
-  return htmlResponse(SELF_CLOSING_HTML);
+  return htmlResponse(connectHandoffPageHtml(outcome.handoff));
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +190,10 @@ export class GatekeeperVendor extends WorkerEntrypoint<Env> implements Gatekeepe
         "Connect a Model Context Protocol server and use its tools from a Gadget. Reads happen " +
         "straight away. Anything that writes waits for your approval.",
     };
+  }
+
+  async versionTag(): Promise<string | undefined> {
+    return workerVersionTag(this.env);
   }
 
   async connectAccount(
@@ -282,8 +298,21 @@ export class GatekeeperUserImpl
         `do. Connect this endpoint through the MCP Server Portals connector instead.`);
     }
     if (scope.tools !== undefined) {
+      const selected = new Set(scope.tools);
       validateToolScopeAgainstCatalog(
-        scope, await fetchTools(this.env, this.#account(), server.endpoint));
+        scope,
+        selected.size === 0
+          ? { tools: [], truncated: false }
+          : await withClient(
+            this.env,
+            this.#account(),
+            server.endpoint,
+            client => client.listMatchingToolIndex(
+              selected.size,
+              tool => selected.has(tool.name),
+            ),
+          ),
+      );
     }
 
     const props: McpGatekeeperImplProps = {
@@ -315,8 +344,8 @@ export class GatekeeperUserImpl
 // ---------------------------------------------------------------------------
 // Verifier
 
-// Required by the `GatekeeperUser` contract but never interrogated, since `addObserver` refuses
-// everyone. Carries no props for the same reason.
+// Required by the `GatekeeperUser` contract but never interrogated, since `addObserver` and
+// `verifyObserverAccess` refuse everyone. Carries no props for the same reason.
 @validateRpc()
 export class McpVerifier extends WorkerEntrypoint<Env> implements GatekeeperUserVerifier {
   verify(): void {}
@@ -354,7 +383,10 @@ class McpServerConfiguratorUI extends RpcTarget implements McpServerConfigurator
   async listToolOptions(): Promise<ConfiguratorUIOption[]> {
     const { tools, truncated } = await this.#tools();
     requireCompleteCatalogForToolSelection(truncated);
-    const isPortal = looksLikePortal(tools, truncated);
+    // `fetchTools` lists with the ordinary catalog cap, so that is the cap reaching it would be
+    // evidence of. Unlike the portal connector, this form refuses a truncated catalog outright
+    // rather than surveying past it, so `truncated` is already known to be false here.
+    const isPortal = looksLikePortal(tools, { truncated, cap: MAX_TOOLS_PER_SERVER });
 
     return tools
       .filter(tool => scopeAllows({}, tool.name, isPortal))
@@ -427,6 +459,38 @@ export class McpGatekeeperImpl
     return this.ctx.props.serverName;
   }
 
+  /**
+   * Every read through this binding reports `server/<serverId>`. `serverId` has been written into
+   * the props of every binding since this gatekeeper was added, so no older binding lacks it. It is
+   * a display slug and can collide across hosts, which is harmless: `verifyObserverAccess` admits
+   * nobody, and endpoint equality and action-kind tags keep using the full endpoint.
+   */
+  get observationSubresources(): string[] {
+    return [serverSubresourceId(this.ctx.props.serverId)];
+  }
+
+  /**
+   * Private-only: a valid `server/<serverId>` for this binding admits no observer, since being
+   * able to authenticate to a pasted endpoint is not evidence of being allowed to see what the
+   * owner read from it. Any other ID fails the whole call, which denies everyone in it. The
+   * inherited `addObserver` still refuses everyone, for reads recorded before subresources.
+   */
+  async verifyObserverAccess(
+    _observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+    subresources: string[],
+  ): Promise<{ allowedObserverIds: string[] }> {
+    assertOwnServerSubresources(subresources, this.ctx.props.serverId);
+    return { allowedObserverIds: [] };
+  }
+
+  /**
+   * The inherited `addObserver` refused everyone, and nothing recorded proves a binding never
+   * read, so history exports the same `server/<serverId>` reads report, which admits nobody.
+   */
+  async getHistoricalSubresources(): Promise<string[]> {
+    return [serverSubresourceId(this.ctx.props.serverId)];
+  }
+
   async describe(): Promise<ResourceDescription> {
     const tools = await this.tools();
     const reads = tools.filter(entry => entry.mode === "read").length;
@@ -437,7 +501,8 @@ export class McpGatekeeperImpl
     const snippet = scope.tools
       ? `${scope.tools.length} named MCP tool${scope.tools.length === 1 ? "" : "s"} on ` +
         `${serverName} \u2014 ${counts}. Other tools are refused.`
-      : `All ${tools.length} MCP tool${plural} on ${serverName} \u2014 ${counts}.`;
+      : `All tools on ${serverName}; ${tools.length} tool definition${plural} shown here ` +
+        `(${counts}).`;
 
     return {
       url: this.resourceUrl,
